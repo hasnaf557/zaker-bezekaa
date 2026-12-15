@@ -576,8 +576,6 @@ correctOf:"{a} of {b} correct", scorePct:"{n}%", lecture:"Lecture", page:"Page",
 noSource:"No source", fromLecture:"From lecture: {n}", viewSource:"Show passage", collapse:"Collapse"
 };
 var STR = { ar: AR, en: EN };
-/* build variant: "app" (APK, key entry enabled) or "web" (public site, no key entry) */
-var APP_VARIANT = "web";
 /* ---------- helpers ---------- */
 function t(k, vars){
   var s = (STR[S.lang] && STR[S.lang][k]) || AR[k] || k;
@@ -1654,132 +1652,15 @@ function buildReview(courseId){
   });
   return review;
 }
-/* ================= AI PROVIDER ADAPTER ================= */
-var PROVIDERS = {
-  gemini: {
-    id:'gemini', name:'Google Gemini', model:'gemini-2.0-flash',
-    url: function(){ return 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent'; },
-    headers: function(key){ return { 'Content-Type':'application/json', 'x-goog-api-key': key }; },
-    body: function(messages){
-      var sys = messages.filter(function(m){ return m.role === 'system'; }).map(function(m){ return m.content; }).join('\n');
-      var turns = messages.filter(function(m){ return m.role !== 'system'; }).map(function(m){
-        return { role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] };
-      });
-      var b = { contents: turns, generationConfig: { temperature: 0.3, maxOutputTokens: 900 } };
-      if (sys) b.systemInstruction = { parts: [{ text: sys }] };
-      return b;
-    },
-    parse: function(j){
-      var c = j && j.candidates && j.candidates[0];
-      var parts = c && c.content && c.content.parts;
-      return parts && parts.length ? parts.map(function(p){ return p.text || ''; }).join('') : '';
-    }
-  },
-  openai: {
-    id:'openai', name:'OpenAI', model:'gpt-4o-mini',
-    url: function(){ return 'https://api.openai.com/v1/chat/completions'; },
-    headers: function(key){ return { 'Content-Type':'application/json', 'Authorization':'Bearer ' + key }; },
-    body: function(messages){ return { model:'gpt-4o-mini', messages: messages, temperature: 0.3, max_tokens: 900 }; },
-    parse: function(j){ return j && j.choices && j.choices[0] && j.choices[0].message ? (j.choices[0].message.content || '') : ''; }
-  },
-  claude: {
-    id:'claude', name:'Anthropic Claude', model:'claude-3-5-sonnet-latest',
-    url: function(){ return 'https://api.anthropic.com/v1/messages'; },
-    headers: function(key){
-      return { 'Content-Type':'application/json', 'x-api-key': key, 'anthropic-version':'2023-06-01',
-        'anthropic-dangerous-direct-browser-access':'true' };
-    },
-    body: function(messages){
-      var sys = messages.filter(function(m){ return m.role === 'system'; }).map(function(m){ return m.content; }).join('\n');
-      var msgs = messages.filter(function(m){ return m.role !== 'system'; }).map(function(m){
-        return { role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content };
-      });
-      var b = { model:'claude-3-5-sonnet-latest', max_tokens: 900, messages: msgs };
-      if (sys) b.system = sys;
-      return b;
-    },
-    parse: function(j){ return j && j.content && j.content.length ? j.content.map(function(c){ return c.text || ''; }).join('') : ''; }
+/* ================= CONNECTED AI (not part of this build) ================= */
+/* No provider SDK, no endpoint and no key handling exists in this file.
+   Any key left over from an older build is erased on load. */
+function clearStoredKeys(){
+  if (all('providerKeys').length){
+    MEM.providerKeys = [];
+    mark('providerKeys');
+    flushNow();
   }
-};
-function keysAllowed(){ return APP_VARIANT === 'app'; }
-function getKeys(){
-  if (!keysAllowed()) return [];
-  return where('providerKeys', function(k){ return k.userId === S.user.id; });
-}
-function keyFor(pid){
-  if (!keysAllowed()) return '';
-  var k = getKeys().filter(function(x){ return x.provider === pid; })[0];
-  return k ? k.key : '';
-}
-function setKey(pid, key){
-  if (!keysAllowed()){
-    toast(t('aiNotAvailable'), 'err');
-    return false;
-  }
-  var existing = getKeys().filter(function(x){ return x.provider === pid; })[0];
-  if (existing) patch('providerKeys', existing.id, { key: key, updatedAt: new Date().toISOString() });
-  else insert('providerKeys', { userId: S.user.id, provider: pid, key: key, updatedAt: new Date().toISOString() });
-  flushNow();
-}
-function clearKey(pid){
-  var existing = getKeys().filter(function(x){ return x.provider === pid; })[0];
-  if (existing) removeRec('providerKeys', existing.id);
-  flushNow();
-}
-function maskKey(k){
-  if (!k) return '';
-  if (k.length <= 8) return '••••';
-  return k.slice(0, 4) + '••••••••' + k.slice(-3);
-}
-function aiErrMsg(code, extra){
-  var m = {
-    no_key: S.lang === 'ar' ? 'مفيش مفتاح API محفوظ للمزوّد ده.' : 'No API key saved for this provider.',
-    auth: S.lang === 'ar' ? 'المفتاح مرفوض (401/403). راجع المفتاح وصلاحياته.' : 'Key rejected (401/403). Check the key and its permissions.',
-    quota: S.lang === 'ar' ? 'تم تجاوز الحد أو الرصيد (429).' : 'Rate limit or quota exceeded (429).',
-    offline: S.lang === 'ar' ? 'مفيش اتصال بالإنترنت أو الطلب اتمنع (CORS/شبكة).' : 'No internet, or the request was blocked (CORS/network).',
-    cors: S.lang === 'ar' ? 'المتصفح منع الطلب (CORS). جرّب مزوّد تاني.' : 'The browser blocked the request (CORS). Try another provider.',
-    bad: S.lang === 'ar' ? 'رد غير مفهوم من المزوّد.' : 'Unreadable response from the provider.',
-    timeout: S.lang === 'ar' ? 'الطلب خد وقت أطول من المسموح.' : 'The request timed out.',
-    http: S.lang === 'ar' ? 'المزوّد رفض الطلب.' : 'The provider rejected the request.'
-  };
-  return m[code] || (S.lang === 'ar' ? 'فشل الاتصال بالمزوّد.' : 'Provider call failed.') + (extra ? ' ' + extra : '');
-}
-async function callProvider(messages, opts){
-  opts = opts || {};
-  if (!keysAllowed()) return { ok:false, code:'no_key', message: t('aiNotAvailable') };
-  var pid = opts.provider || (S.user && S.user.aiProvider) || 'gemini';
-  var P = PROVIDERS[pid];
-  if (!P) return { ok:false, code:'bad', message: aiErrMsg('bad') };
-  var key = keyFor(pid);
-  if (!key) return { ok:false, code:'no_key', message: aiErrMsg('no_key') };
-  var ctrl = new AbortController();
-  var to = setTimeout(function(){ ctrl.abort(); }, opts.timeout || 30000);
-  try {
-    var res = await fetch(P.url(key), {
-      method:'POST', headers: P.headers(key), body: JSON.stringify(P.body(messages)), signal: ctrl.signal
-    });
-    clearTimeout(to);
-    if (res.status === 401 || res.status === 403) return { ok:false, code:'auth', message: aiErrMsg('auth'), status: res.status };
-    if (res.status === 429) return { ok:false, code:'quota', message: aiErrMsg('quota'), status: res.status };
-    if (!res.ok){
-      var detail = '';
-      try { var ej = await res.json(); detail = (ej.error && (ej.error.message || ej.error.status)) || ''; } catch(e){}
-      var code = res.status === 400 ? (/api[ _-]?key|invalid|unauthor/i.test(detail) ? 'auth' : 'bad') : 'http';
-      return { ok:false, code: code, message: aiErrMsg(code) + ' (' + res.status + ')' + (detail ? ' — ' + String(detail).slice(0, 140) : ''), status: res.status };
-    }
-    var j = await res.json();
-    var text = P.parse(j);
-    if (!text) return { ok:false, code:'bad', message: aiErrMsg('bad') };
-    return { ok:true, text: text, provider: pid, model: P.model };
-  } catch(e){
-    clearTimeout(to);
-    var code = (e && e.name === 'AbortError') ? 'timeout' : 'offline';
-    return { ok:false, code: code, message: aiErrMsg(code), detail: String(e && e.message || e).slice(0, 160) };
-  }
-}
-function aiReady(){
-  if (!S.user || !S.user.aiEngine || S.user.aiEngine === 'local') return false;
-  return !!keyFor(S.user.aiEngine);
 }
 /* ================= STATE / ROUTER ================= */
 var S = { lang:'ar', theme:'light', user:null, profile:null, route:'home', p:{}, authView:'login', authErr:'', firstRun:false, quiz:null, fc:null, reviewId:null };
@@ -2440,28 +2321,6 @@ ACTIONS['summary-gen'] = async function(b){
   var out = el('summaryOut');
   b.disabled = true;
   out.innerHTML = '<div class="loader"><span class="spin"></span><span>' + esc(t('processing')) + '</span></div>';
-  var useAI = aiReady();
-  if (useAI){
-    var text = chunks.map(function(c){ return c.text; }).join('\n').slice(0, 12000);
-    var prompt = S.lang === 'ar'
-      ? 'لخّص نص المحاضرة التالي بالعربية بأسلوب "' + t('variant' + variant.charAt(0).toUpperCase() + variant.slice(1)) + '". التزم بالنص فقط ولا تخترع معلومات. اكتب كل نقطة في سطر مستقل بدون ترقيم.'
-      : 'Summarise the following lecture text in English in the style "' + t('variant' + variant.charAt(0).toUpperCase() + variant.slice(1)) + '". Use only the text, do not invent. One point per line.';
-    var res = await callProvider([{ role:'system', content: prompt }, { role:'user', content: text }]);
-    if (res.ok){
-      var lines = res.text.split('\n').map(function(s){ return s.replace(/^[\-\*\u2022\d\.\)\s]+/, '').trim(); })
-        .filter(function(s){ return s.length > 8; }).slice(0, 24)
-        .map(function(s){ return { text:s, chunkId: chunks[0].id, sidx:0, page: chunks[0].page, section: chunks[0].section, ai:true }; });
-      removeWhere('summaries', function(x){ return x.lectureId === lid && x.variant === variant; });
-      var sum = insert('summaries', { userId:S.user.id, courseId: chunks[0].courseId, lectureId:lid, variant:variant,
-        lines: lines, provider: PROVIDERS[res.provider] ? PROVIDERS[res.provider].name : res.provider, createdAt: new Date().toISOString() });
-      flushNow();
-      out.innerHTML = summaryHTML(sum);
-      b.disabled = false;
-      toast(t('generatedAt') + ': ' + sum.provider, 'ok');
-      return;
-    }
-    toast(res.message + ' — ' + (S.lang === 'ar' ? 'رجعت للمحرك المحلي' : 'fell back to the local engine'), 'err');
-  }
   try {
     var local = summarize(chunks, variant);
     removeWhere('summaries', function(x){ return x.lectureId === lid && x.variant === variant; });
@@ -2507,19 +2366,12 @@ ROUTES.tutor = function(p){
     if (!conv) conv = insert('conversations', { userId:S.user.id, courseId: cid, title: course ? course.name : '', createdAt: new Date().toISOString() });
     msgs = where('messages', function(m){ return m.conversationId === conv.id; });
   }
-  var engineOpts = '<option value="local">' + esc(S.lang === 'ar' ? 'المحرك المحلي' : 'Local engine') + '</option>' +
-    (keysAllowed() ? Object.keys(PROVIDERS) : []).map(function(pid){
-      var has = !!keyFor(pid);
-      return '<option value="' + pid + '"' + ((S.user.aiEngine === pid) ? ' selected' : '') + (has ? '' : ' disabled') + '>' +
-        esc(PROVIDERS[pid].name) + (has ? '' : ' — ' + esc(S.lang === 'ar' ? 'مفيش مفتاح' : 'no key')) + '</option>';
-    }).join('');
   var html = '<div class="card tight"><div class="row between gap6"><div class="row" style="min-width:0"><div class="li-ic">' + ic('chat', 19) + '</div>' +
     '<select class="select" id="tutorCourse" data-change="tutor-course" style="min-height:42px;max-width:190px">' +
       (cs.length ? cs.map(function(c){ return '<option value="' + c.id + '"' + (c.id === cid ? ' selected' : '') + '>' + esc(c.name) + '</option>'; }).join('') : '<option value="">' + esc(t('noCourses')) + '</option>') +
     '</select></div>' +
     '<button class="icon-btn" data-act="chat-clear" data-id="' + (conv ? conv.id : '') + '" aria-label="' + esc(t('clearChat')) + '">' + ic('trash', 18) + '</button></div>' +
-    '<div class="row gap6 mt8"><span class="xs muted">' + esc(S.lang === 'ar' ? 'المحرك' : 'Engine') + ':</span>' +
-    '<select class="select" id="tutorEngine" data-change="tutor-engine" style="min-height:38px;padding-block:6px;font-size:13px">' + engineOpts + '</select></div></div>';
+    '</div>';
   if (!cid){
     html += '<div class="empty mt12"><div class="ico">' + ic('chat', 24) + '</div><div class="t">' + esc(t('chooseCourse')) + '</div>' +
       '<button class="btn btn-primary btn-sm" data-act="nav" data-route="courses">' + esc(t('myCourses')) + '</button></div>';
@@ -2550,20 +2402,6 @@ ROUTES.tutor = function(p){
   if (inp) inp.addEventListener('keydown', function(ev){ if (ev.key === 'Enter'){ ev.preventDefault(); ACTIONS.ask(qs('[data-act="ask"]')); } });
 };
 ACTIONS['tutor-course'] = function(sel){ S.tutorCourse = sel.value; navigate('tutor', sel.value); };
-ACTIONS['tutor-engine'] = function(sel){
-  var v = sel.value;
-  if (v !== 'local' && !keysAllowed()){ toast(t('aiNotAvailable'), 'err'); sel.value = 'local'; return; }
-  if (v !== 'local' && !keyFor(v)){
-    toast(aiErrMsg('no_key'), 'err');
-    sel.value = 'local';
-    return;
-  }
-  patch('users', S.user.id, { aiEngine: v });
-  S.user = byId('users', S.user.id);
-  flushNow();
-  toast(S.lang === 'ar' ? 'تم تغيير المحرك' : 'Engine switched', 'ok');
-  render();
-};
 ACTIONS['chat-clear'] = function(b){
   var id = b.getAttribute('data-id');
   if (!id) return;
@@ -2588,34 +2426,15 @@ ACTIONS['ask'] = async function(b){
   var chunks = courseChunks(cid);
   var lectureName = function(lid){ var l = byId('lectures', lid); return l ? l.title : ''; };
   var local = answerFromContent(chunks, q, lectureName);
-  var engine = S.user.aiEngine || 'local';
-  var usedFallback = '', providerName = '';
-  var answer = local;
-  if (engine !== 'local' && keyFor(engine)){
-    var ctx = local.ok ? local.citations.map(function(c){ return c.text; }).join('\n\n') : chunks.slice(0, 4).map(function(c){ return c.text; }).join('\n\n');
-    var sys = S.lang === 'ar'
-      ? 'أنت مدرس مساعد. جاوب بالعربية من النص المرفق فقط. لو الإجابة مش موجودة في النص قول بالحرف: "' + t('noAnswer') + '" وبلاش تخترع. اقتبس جملة قصيرة من النص في آخر إجابتك.'
-      : 'You are a study tutor. Answer in English using only the supplied text. If the answer is not there, say exactly: "' + t('noAnswer') + '" and do not invent. Quote one short sentence from the text at the end.';
-    var res = await callProvider([{ role:'system', content: sys }, { role:'user', content: 'النص:\n' + ctx + '\n\nالسؤال: ' + q }]);
-    if (res.ok){
-      providerName = PROVIDERS[engine].name;
-      answer = { ok:true, text: res.text, citations: local.ok ? local.citations : [], provider: providerName };
-    } else {
-      usedFallback = res.message;
-      toast(res.message + ' — ' + (S.lang === 'ar' ? 'جاوبت من المحرك المحلي' : 'answered locally'), 'err');
-    }
-  }
   var typing = el('typing'); if (typing) typing.remove();
-  var text, cites = [], fallback = usedFallback;
-  if (answer.ok){
-    text = answer.text;
-    cites = answer.citations || [];
-    if (providerName) text += '\n\n— ' + providerName;
+  var text, cites = [];
+  if (local.ok){
+    text = local.text;
+    cites = local.citations || [];
   } else {
     text = t('noAnswer') + '\n' + t('noAnswerSub');
-    fallback = fallback || (engine !== 'local' && !keyFor(engine) ? aiErrMsg('no_key') : '');
   }
-  insert('messages', { conversationId: conv.id, role:'tutor', text:text, citations:cites, fallback:fallback, createdAt:new Date().toISOString() });
+  insert('messages', { conversationId: conv.id, role:'tutor', text:text, citations:cites, fallback:'', createdAt:new Date().toISOString() });
   flushNow();
   ROUTES.tutor({ id: cid });
 };
@@ -3159,31 +2978,6 @@ function fmtSize(b){
   if (b > 1024) return Math.round(b / 1024) + ' KB';
   return b + ' B';
 }
-function providerCard(pid){
-  var P = PROVIDERS[pid];
-  var key = keyFor(pid);
-  var canEdit = keysAllowed();
-  var active = canEdit && S.user.aiEngine === pid;
-  var actions;
-  if (!canEdit){
-    actions = '<button class="btn btn-sm btn-ghost" disabled aria-disabled="true">' + ic('lock', 15) + esc(t('aiAddKey')) + '</button>' +
-      '<span class="hint">' + esc(t('aiNotAvailable')) + '</span>';
-  } else if (!key){
-    actions = '<button class="btn btn-sm btn-soft" data-act="ai-key" data-p="' + pid + '">' + esc(t('aiAddKey')) + '</button>';
-  } else {
-    actions = '<button class="btn btn-sm btn-ghost" data-act="ai-key" data-p="' + pid + '">' + esc(t('aiChangeKey')) + '</button>' +
-      '<button class="btn btn-sm btn-ghost" data-act="ai-test" data-p="' + pid + '">' + esc(t('aiTest')) + '</button>' +
-      '<button class="btn btn-sm btn-danger" data-act="ai-del" data-p="' + pid + '">' + esc(t('delete')) + '</button>' +
-      (!active ? '<button class="btn btn-sm btn-primary" data-act="ai-use" data-p="' + pid + '">' + esc(t('aiUse')) + '</button>' : '');
-  }
-  return '<div class="card tight" style="' + (active ? 'border-color:var(--purple)' : '') + '">' +
-    '<div class="row between"><div class="row"><div class="li-ic">' + ic('spark', 18) + '</div><div>' +
-    '<div class="li-t">' + esc(P.name) + (active ? ' <span class="tag tag-info">' + esc(t('aiActiveNow')) + '</span>' : '') + '</div>' +
-    '<div class="li-s mono">' + esc(P.model) + '</div></div></div>' +
-    (key ? '<span class="tag tag-ok">' + esc(t('aiKeySaved')) + '</span>' : '<span class="tag tag-warn">' + esc(t('aiNoKeyTag')) + '</span>') + '</div>' +
-    '<div class="sm muted mt8">' + (key ? '<span class="mono">' + esc(maskKey(key)) + '</span>' : esc(t('aiNoKeyLine'))) + '</div>' +
-    '<div class="row wrap gap6 mt8">' + actions + '</div></div>';
-}
 ROUTES.settings = function(){
   var u = S.user;
   var p = S.profile || {};
@@ -3198,17 +2992,12 @@ ROUTES.settings = function(){
   html += '<div class="card mt12"><div class="card-t">' + ic(S.theme === 'dark' ? 'moon' : 'sun', 18) + esc(t('theme')) + '</div><div class="seg mt8">' +
     '<button data-act="set-theme" data-v="light" aria-pressed="' + (S.theme === 'light') + '">' + esc(t('light')) + '</button>' +
     '<button data-act="set-theme" data-v="dark" aria-pressed="' + (S.theme === 'dark') + '">' + esc(t('dark')) + '</button></div></div>';
-  html += '<div class="section-title"><div class="h2">' + esc(t('aiProvider')) + '</div><span class="chip">' + esc(!keysAllowed() || S.user.aiEngine === 'local' || !S.user.aiEngine ? t('aiLocal') : PROVIDERS[S.user.aiEngine].name) + '</span></div>';
-  html += '<p class="hint mb8">' + esc(keysAllowed() ? t('aiHint') : t('aiWebNote')) + '</p>';
-  if (keysAllowed()) html += '<div class="card tight mb12" style="border-color:var(--warn);background:var(--warn-bg)"><div class="row" style="align-items:flex-start"><div style="color:var(--warn);flex:0 0 auto">' + ic('alert', 18) + '</div><div class="sm">' + esc(t('aiAppWarn')) + '</div></div></div>';
-  html += '<div class="stack">' + ['gemini','openai','claude'].map(providerCard).join('') + '</div>';
-  html += '<div class="card mt12"><div class="row between"><div><div class="li-t">' + esc(t('aiEngine')) + '</div><div class="li-s">' + esc(t('aiEngineHint')) + '</div></div></div>' +
-    '<select class="select mt8" data-change="ai-engine"' + (keysAllowed() ? '' : ' disabled') + '>' +
-      '<option value="local" selected>' + esc(t('aiLocal')) + '</option>' +
-      (keysAllowed() ? ['gemini','openai','claude'].map(function(pid){
-        return '<option value="' + pid + '"' + (S.user.aiEngine === pid ? ' selected' : '') + '>' + esc(PROVIDERS[pid].name) + (keyFor(pid) ? '' : ' — ' + esc(t('aiNoKey'))) + '</option>';
-      }).join('') : '') + '</select>' +
-    '<div class="locked mt12"><div class="ic">' + ic('lock', 18) + '</div><div><div class="t">' + esc(t('cloudT')) + '</div><div class="d">' + esc(t('cloudD')) + '</div><span class="req">' + esc(t('reqApi')) + '</span></div></div></div>';
+  html += '<div class="section-title"><div class="h2">' + esc(t('aiPanelTitle')) + '</div></div>';
+  html += '<div class="card"><div class="row" style="align-items:flex-start"><div class="li-ic" style="flex:0 0 auto">' + ic('spark', 20) + '</div>' +
+    '<div class="grow"><div class="li-t">' + esc(t('aiPanelHead')) + '</div>' +
+    '<p class="sm muted mt8" style="line-height:1.9">' + esc(t('aiPanelBody')) + '</p>' +
+    '<p class="sm muted mt8" style="line-height:1.9">' + esc(t('aiPanelLocal')) + '</p></div></div>' +
+    '<div class="locked mt12"><div class="ic">' + ic('lock', 18) + '</div><div><div class="t">' + esc(t('cloudT')) + '</div><div class="d">' + esc(t('cloudD')) + '</div><span class="req">' + esc(t('reqServer')) + '</span></div></div></div>';
   html += '<div class="card mt12"><div class="card-t">' + ic('db', 18) + esc(t('dataMgmt')) + '</div>' +
     '<div class="kv mt8"><span class="k">' + esc(t('dbEngine')) + '</span><span class="v">' + (DBX.mode === 'idb' ? esc(t('dbIDB')) : esc(t('dbLS'))) + '</span></div>' +
     '<div class="kv"><span class="k">' + esc(t('storageUsed')) + '</span><span class="v">' + esc(fmtSize(storageSize())) + '</span></div>' +
@@ -3241,65 +3030,6 @@ ACTIONS['set-lang'] = function(b){
 ACTIONS['set-theme'] = function(b){
   S.theme = b.getAttribute('data-v');
   prefsSave(); applyChrome(); render();
-};
-ACTIONS['ai-engine'] = function(sel){
-  var v = sel.value;
-  if (v !== 'local' && !keyFor(v)){ toast(aiErrMsg('no_key'), 'err'); sel.value = 'local'; return; }
-  patch('users', S.user.id, { aiEngine: v });
-  S.user = byId('users', S.user.id);
-  flushNow();
-  render();
-};
-ACTIONS['ai-key'] = function(b){
-  if (!keysAllowed()){ toast(t('aiNotAvailable'), 'err'); return; }
-  var pid = b.getAttribute('data-p');
-  var P = PROVIDERS[pid];
-  modal(P.name + ' — ' + t('aiKey'), '<p class="hint mb12">' + esc(t('aiKeyHint')) + '</p>' +
-    '<form data-act="ai-key-save" data-p="' + pid + '">' +
-    '<div class="field"><label for="aiKeyInput">API key</label><input class="input" id="aiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="sk-… / AIza…"></div>' +
-    '<button class="btn btn-primary btn-block" type="submit">' + esc(t('save')) + '</button></form>' +
-    '<div id="aiKeyMsg" class="hint mt8"></div>');
-};
-ACTIONS['ai-key-save'] = function(form){
-  var pid = form.getAttribute('data-p');
-  var v = (el('aiKeyInput').value || '').trim();
-  if (v.length < 12){ el('aiKeyMsg').textContent = t('errFields'); return; }
-  setKey(pid, v);
-  closeModal();
-  toast(t('saved'), 'ok');
-  render();
-};
-ACTIONS['ai-del'] = function(b){
-  var pid = b.getAttribute('data-p');
-  confirmBox(t('delete'), t('thisCannotBeUndone'), function(){
-    clearKey(pid);
-    if (S.user.aiEngine === pid){ patch('users', S.user.id, { aiEngine:'local' }); S.user = byId('users', S.user.id); flushNow(); }
-    toast(t('saved'), 'ok'); render();
-  }, t('delete'), true);
-};
-ACTIONS['ai-use'] = function(b){
-  if (!keysAllowed()){ toast(t('aiNotAvailable'), 'err'); return; }
-  var pid = b.getAttribute('data-p');
-  patch('users', S.user.id, { aiEngine: pid });
-  S.user = byId('users', S.user.id);
-  flushNow(); toast(PROVIDERS[pid].name, 'ok'); render();
-};
-ACTIONS['ai-test'] = async function(b){
-  if (!keysAllowed()){ toast(t('aiNotAvailable'), 'err'); return; }
-  var pid = b.getAttribute('data-p');
-  b.disabled = true;
-  var old = b.textContent;
-  b.textContent = '…';
-  var res = await callProvider([{ role:'user', content:'Reply with the single word: ok' }], { provider: pid, timeout: 25000 });
-  b.disabled = false;
-  b.textContent = old;
-  if (res.ok) toast(PROVIDERS[pid].name + ': ' + (S.lang === 'ar' ? 'الاتصال شغال' : 'connection works'), 'ok');
-  else {
-    toast(res.message, 'err');
-    modal(PROVIDERS[pid].name + ' — ' + t('error'), '<div class="errbox">' + ic('alert', 18) + '<div>' + esc(res.message) + '</div></div>' +
-      (res.detail ? '<p class="hint mt8 mono">' + esc(res.detail) + '</p>' : '') +
-      '<p class="hint mt12">' + esc(S.lang === 'ar' ? 'التطبيق هيفضل شغال بالمحرك المحلي.' : 'The app keeps working on the local engine.') + '</p>');
-  }
 };
 ACTIONS['export-all'] = function(){
   var dump = {};
@@ -3429,17 +3159,11 @@ Object.assign(AR, {
   aiKey:'مفتاح API',
   aiKeyHint:'الصق المفتاح هنا. بيتخزن في IndexedDB على الجهاز ده فقط، ومش بيظهر تاني بعد الحفظ، ومش بيتصدّر في ملف البيانات.',
   unread:'غير مقروء',
-  aiAddKey:'أضف مفتاح',
-  aiChangeKey:'تغيير المفتاح',
-  aiTest:'اختبار الاتصال',
-  aiUse:'استخدمه',
-  aiKeySaved:'مفتاح محفوظ',
-  aiNoKeyTag:'مفيش مفتاح',
-  aiNoKeyLine:'مفيش مفتاح — التطبيق بيشتغل بالمحرك المحلي.',
-  aiActiveNow:'المحرك الحالي',
-  aiNotAvailable:'غير متاح في نسخة الويب',
-  aiWebNote:'نسخة الويب مش بتحفظ مفاتيح API. لو عايز تستخدم مفتاحك الخاص، نزّل التطبيق على موبايلك.',
-  aiAppWarn:'المفتاح بيتحفظ على الجهاز ده فقط. أي حد يستخدم الموبايل ده أو نفس بروفايل المتصفح يقدر يوصل للمفتاح. استخدم مفتاح معمول للتطبيق ده بس ومحدود على Gemini API عشان تقلل الضرر.'
+  reqServer:'يحتاج سيرفر — غير متاح في النسخة المحلية',
+  aiPanelTitle:'الذكاء الاصطناعي المتصل',
+  aiPanelHead:'الميزات المتصلة مش موجودة في النسخة دي',
+  aiPanelBody:'المدرس اللي بيرد بأسلوب بشري، أو التلخيص بإعادة صياغة، محتاجين ذكاء اصطناعي متصل بيشتغل على سيرفر. السيرفر هو اللي بيحتفظ بمفتاح المزوّد بعيد عن الجهاز، وبالتالي المفتاح مايبقاش موجود على الموبايل ولا في الصفحة.',
+  aiPanelLocal:'النسخة الحالية شغالة بالكامل على المحرك المحلي: هو اللي بيعمل الملخصات، والمدرس، والاختبارات، والبطاقات، وكل ده بدون إنترنت.'
 });
 Object.assign(EN, {
   aiProvider:'AI provider',
@@ -3451,17 +3175,11 @@ Object.assign(EN, {
   aiKey:'API key',
   aiKeyHint:'Paste the key. It is stored in IndexedDB on this device only, never shown again after saving, and never included in exports.',
   unread:'Unread',
-  aiAddKey:'Add key',
-  aiChangeKey:'Replace key',
-  aiTest:'Test',
-  aiUse:'Use it',
-  aiKeySaved:'key saved',
-  aiNoKeyTag:'no key',
-  aiNoKeyLine:'No key. The app runs on the local engine.',
-  aiActiveNow:'active',
-  aiNotAvailable:'Not available in the web version',
-  aiWebNote:'The web version does not store API keys. Install the app on your phone if you want to use your own key.',
-  aiAppWarn:'The key is stored on this device only. Anyone who uses this phone or this browser profile can reach it. Use a key made for this app alone and restricted to the Gemini API to limit the damage.'
+  reqServer:'Needs a server, unavailable in the local build',
+  aiPanelTitle:'Connected AI',
+  aiPanelHead:'Connected features are not part of this build',
+  aiPanelBody:'A tutor that answers in free human style, or a summary that rewrites instead of extracting, needs connected AI running on a server. The server is what keeps the provider key away from the device, so the key never sits on the phone or in the page.',
+  aiPanelLocal:'This build runs entirely on the local engine: it produces the summaries, the tutor answers, the quizzes and the flashcards, all without internet.'
 });
 /* ================= SEED DATA ================= */
 var LECTURE_1 = [
@@ -3563,7 +3281,7 @@ function seedDemo(){
   var user = insert('users', {
     name:'مستخدم تجريبي', email:'student@zaker.test', salt:salt,
     passHash: hashPass('123456', salt), q:'school', aHash: hashPass('ashmoun', salt),
-    role:'student', aiEngine:'local', demo:true, createdAt: new Date().toISOString()
+    role:'student', demo:true, createdAt: new Date().toISOString()
   });
   var uni = where('universities', function(u){ return u.name === 'جامعة المنوفية'; })[0];
   var fac = where('faculties', function(f){ return f.universityId === (uni && uni.id) && f.name === 'التربية النوعية'; })[0];
@@ -3684,6 +3402,7 @@ async function boot(){
   });
   try {
     await initStore();
+    clearStoredKeys();
     if (!all('universities').length) seedAcademics();
     if (!where('users', function(u){ return u.email === 'student@zaker.test'; }).length) seedDemo();
     var sid = null;
@@ -3691,7 +3410,6 @@ async function boot(){
     if (sid){
       var u = byId('users', sid);
       if (u){
-        if (!keysAllowed() && u.aiEngine && u.aiEngine !== 'local'){ u.aiEngine = 'local'; mark('users'); flushNow(); }
         S.user = u;
         S.profile = where('academicProfiles', function(p){ return p.userId === u.id; })[0] || null;
       }
@@ -3722,4 +3440,4 @@ else boot();
 
 </script>
 </body>
-  </html>
+</html>
